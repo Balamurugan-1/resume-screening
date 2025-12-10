@@ -1,25 +1,29 @@
 # main.py
 """
-Resume Screening — Scoring edition with cleaning + section-weighted TF-IDF
- - GET /                health
- - POST /score          parse, skills, + TF-IDF (section-weighted) + SBERT + combined score + top TF-IDF terms
- - POST /rewrite_bullets and /extract_structured_resume are available if llm_utils.py is present and GEMINI_API_KEY set
+Merged main.py for Resume Screening
+- TF-IDF (section-weighted) + SBERT scoring
+- Robust LLM integration (via llm_utils.py)
+- Endpoints: GET /, POST /score, POST /rewrite_bullets, POST /extract_structured_resume, POST /full_pipeline
 """
 from dotenv import load_dotenv
 load_dotenv()
 
-import os, io, re, logging
+import os
+import io
+import re
+import logging
 from typing import Optional, Dict, List, Any, Tuple
 from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Body
 from pydantic import BaseModel
-import pdfplumber, docx
+import pdfplumber
+import docx
 import numpy as np
 
 # TF-IDF
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-# optional SBERT
+# SBERT (optional)
 sbert = None
 try:
     from sentence_transformers import SentenceTransformer
@@ -27,21 +31,23 @@ try:
 except Exception:
     sbert = None
 
-# local skill extractor (ensure skill_extractor.py and skills.json exist)
+# local modules
 from skill_extractor import SkillExtractor
 skill_extractor = SkillExtractor()
 
-# optional llm utils
+# llm_utils (robust helper) - may raise if not installed
 try:
-    from llm_utils import safe_rewrite_bullets, generate_structured
+    from llm_utils import generate_structured, safe_rewrite_bullets
     _HAS_LLM_UTILS = True
 except Exception:
+    generate_structured = None
+    safe_rewrite_bullets = None
     _HAS_LLM_UTILS = False
 
-app = FastAPI(title="Resume Screening — TFIDF + SBERT + Cleaning")
+app = FastAPI(title="Resume Screening — merged")
 
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("resume_app")
+logger = logging.getLogger("main")
 
 SECTION_HEADERS = [
     "education", "experience", "work experience", "professional experience",
@@ -50,7 +56,7 @@ SECTION_HEADERS = [
 ]
 
 # -------------------------
-# Extraction & parsing (same as before)
+# Extraction & parsing
 # -------------------------
 def extract_text_from_pdf(file_bytes: bytes) -> str:
     pages = []
@@ -119,31 +125,21 @@ def split_into_sections(text: str) -> Dict[str, str]:
     return sections
 
 # -------------------------
-# Text cleaning helpers (to fix concatenated tokens from pdfplumber)
+# Cleaning helpers (same as earlier)
 # -------------------------
-# small built-in stoplist to avoid extra dependency on nltk
 _BUILTIN_STOPWORDS = {
     "the","and","a","an","of","to","in","for","on","with","by","at","from","as","is","are","this","that",
     "was","were","be","been","has","have","had","will","can","may","or","•", "-", "—", ":", ";", "–"
 }
 
 def split_camel_and_join(text: str) -> str:
-    """
-    Insert spaces between lowercase->Upper transitions and between letters and digits.
-    Replace many non-word punctuation by spaces. Collapse whitespace.
-    """
     if not text:
         return text
-    # add space between camelCase or lowerUpper
     t = re.sub(r'([a-z])([A-Z])', r'\1 \2', text)
-    # split letter-digit and digit-letter
     t = re.sub(r'([a-zA-Z])([0-9])', r'\1 \2', t)
     t = re.sub(r'([0-9])([a-zA-Z])', r'\1 \2', t)
-    # replace pipes/bullets/newlines with space
     t = re.sub(r'[\|\•\t\r\n]+', ' ', t)
-    # replace any series of non-alphanum, except +, #, ., with space
     t = re.sub(r'[^0-9a-zA-Z\+\#\.\-]+', ' ', t)
-    # collapse spaces
     t = re.sub(r'\s+', ' ', t).strip()
     return t
 
@@ -153,10 +149,8 @@ def remove_noise_tokens(tokens: List[str]) -> List[str]:
         t = tok.lower().strip()
         if len(t) <= 1:
             continue
-        # remove common year tokens like 2025, 2022, etc.
         if re.fullmatch(r'\d{2,4}', t):
             continue
-        # remove pure numeric tokens
         if re.fullmatch(r'\d+', t):
             continue
         if t in _BUILTIN_STOPWORDS:
@@ -165,10 +159,6 @@ def remove_noise_tokens(tokens: List[str]) -> List[str]:
     return out
 
 def basic_clean_text_for_tfidf(text: str) -> str:
-    """
-    Full pipeline: camel-split, lowercase, token filter, join.
-    Returns cleaned text ready for TF-IDF vectorizer.
-    """
     if not text:
         return ""
     s = split_camel_and_join(text)
@@ -181,10 +171,6 @@ def basic_clean_text_for_tfidf(text: str) -> str:
 # Scoring helpers
 # -------------------------
 def compute_tfidf_score(resume_text: str, job_text: str) -> Tuple[float, List[Tuple[str, float]]]:
-    """
-    Clean both texts first then compute TF-IDF similarity.
-    Returns (similarity, top_terms)
-    """
     resume_clean = basic_clean_text_for_tfidf(resume_text)
     job_clean = basic_clean_text_for_tfidf(job_text)
     if not resume_clean or not job_clean:
@@ -209,10 +195,6 @@ def compute_tfidf_score(resume_text: str, job_text: str) -> Tuple[float, List[Tu
 
 def section_weighted_scoring(sections: Dict[str, str], job_text: str,
                             weights: Optional[Dict[str, float]] = None) -> Tuple[float, List[Tuple[str,float]]]:
-    """
-    Score sections independently and return weighted average + aggregated top terms.
-    Default weights emphasize skills and experience.
-    """
     if weights is None:
         weights = {"skills":0.5, "experience":0.35, "education":0.05, "full_text":0.1}
     scores = []
@@ -229,7 +211,6 @@ def section_weighted_scoring(sections: Dict[str, str], job_text: str,
         return 0.0, []
     total_w = sum(w for _, w in scores)
     weighted = sum(sc * w for sc, w in scores) / total_w if total_w>0 else 0.0
-    # aggregate top terms: keep max value per term
     term_map = {}
     for term, val in top_terms_agg:
         term_map[term] = max(term_map.get(term, 0.0), val)
@@ -239,7 +220,6 @@ def section_weighted_scoring(sections: Dict[str, str], job_text: str,
 def compute_sbert_score(resume_text: str, job_text: str) -> Optional[float]:
     if sbert is None:
         return None
-    # apply light cleaning that preserves semantics (split camel helps a lot)
     resume_for_sbert = split_camel_and_join(resume_text)
     job_for_sbert = split_camel_and_join(job_text)
     emb = sbert.encode([resume_for_sbert, job_for_sbert], convert_to_numpy=True)
@@ -253,7 +233,7 @@ def combine_scores(tfidf_score: float, sbert_score: Optional[float], w_tfidf:flo
     return float(max(0.0, min(1.0, combined)))
 
 # -------------------------
-# Response model
+# Response models
 # -------------------------
 class ScoreResponse(BaseModel):
     filename: str
@@ -264,6 +244,31 @@ class ScoreResponse(BaseModel):
     sbert_score: Optional[float]
     combined_score: float
     top_tfidf_terms: List[List[Any]]
+    note: Optional[str] = None
+
+class RewriteRequest(BaseModel):
+    bullets: List[str]
+    role_context: Optional[str] = None
+
+class RewriteResponseItem(BaseModel):
+    original: str
+    rewrite: str
+    explanation: Optional[str] = None
+
+class RewriteResponse(BaseModel):
+    rewrites: List[RewriteResponseItem]
+
+class FullPipelineResponse(BaseModel):
+    filename: str
+    size_bytes: int
+    parsed_sections: Dict[str, str]
+    extracted_skills: Dict[str, int]
+    tfidf_score: float
+    sbert_score: Optional[float]
+    combined_score: float
+    top_tfidf_terms: List[List[Any]]
+    structured_resume: Optional[Dict[str, Any]] = None
+    rewritten_bullets: Optional[List[Dict[str, str]]] = None
     note: Optional[str] = None
 
 # -------------------------
@@ -289,20 +294,16 @@ async def score_resume(resume: UploadFile = File(...), job_description: str = Fo
     skills_text = sections.get("skills", "") + "\n" + sections.get("full_text", "")
     extracted_skills = skill_extractor.extract(skills_text)
 
-    # Section-weighted TF-IDF (preferred)
     tfidf_score, top_terms = section_weighted_scoring(sections, job_description)
-    # fallback: if zero, try full-text
     if tfidf_score == 0.0:
-        tfidf_score, top_terms = compute_tfidf_score(sections.get("full_text",""), job_description)
+        tfidf_score, top_terms = compute_tfidf_score(sections.get("full_text", ""), job_description)
 
-    # SBERT
     try:
-        sbert_score = compute_sbert_score(sections.get("full_text",""), job_description)
+        sbert_score = compute_sbert_score(sections.get("full_text", ""), job_description)
     except Exception:
         sbert_score = None
 
     combined = combine_scores(tfidf_score, sbert_score)
-
     top_terms_serializable = [[t, round(val,6)] for t, val in top_terms]
     short_sections = {k: re.sub(r"\s+", " ", v).strip()[:1200] + ("..." if len(v)>1200 else "") for k,v in sections.items()}
 
@@ -322,20 +323,8 @@ async def score_resume(resume: UploadFile = File(...), job_description: str = Fo
         note=note
     )
 
-# Optional LLM endpoints if llm_utils exists
+# LLM endpoints (if llm_utils is available)
 if _HAS_LLM_UTILS:
-    class RewriteRequest(BaseModel):
-        bullets: List[str]
-        role_context: Optional[str] = None
-
-    class RewriteResponseItem(BaseModel):
-        original: str
-        rewrite: str
-        explanation: Optional[str] = None
-
-    class RewriteResponse(BaseModel):
-        rewrites: List[RewriteResponseItem]
-
     @app.post("/rewrite_bullets", response_model=RewriteResponse)
     def rewrite_bullets(req: RewriteRequest):
         api_key = os.getenv("GEMINI_API_KEY")
@@ -362,8 +351,138 @@ if _HAS_LLM_UTILS:
             raise HTTPException(status_code=503, detail="GEMINI_API_KEY not configured.")
         prompt = "Extract structured resume information (experiences, skills, education). Return JSON."
         try:
-            structured = generate_structured(prompt=prompt + "\n\n" + req.get("full_text", "")[:30000])
+            raw = generate_structured(prompt=prompt + "\n\n" + req.get("full_text", "")[:30000])
         except Exception as e:
             logger.exception("LLM structured extraction failed")
             raise HTTPException(status_code=500, detail=f"LLM error: {e}")
+
+        # normalize result: generate_structured returns a dict (normalized) or {'__raw_text': ...}
+        structured = None
+        try:
+            if isinstance(raw, dict) and "__raw_text" in raw:
+                # attempt to parse embedded json
+                import json as _json
+                try:
+                    structured = _json.loads(raw["__raw_text"])
+                except Exception:
+                    structured = raw
+            else:
+                structured = raw
+        except Exception:
+            structured = {"__raw_text": str(raw)}
+
         return {"structured": structured}
+
+# Combined pipeline
+@app.post("/full_pipeline", response_model=FullPipelineResponse)
+async def full_pipeline(
+    resume: UploadFile = File(...),
+    job_description: str = Form(...),
+    rewrite_bullets: bool = Form(False),
+    extract_structured_flag: bool = Form(False),
+    max_rewrite_bullets: int = Form(6)
+):
+    contents = await resume.read()
+    size = len(contents)
+    resume.file.seek(0)
+    try:
+        extracted = extract_text_from_upload(resume)
+    except Exception as e:
+        logger.exception("Extraction failed")
+        raise HTTPException(status_code=500, detail=f"extraction error: {e}")
+
+    sections = split_into_sections(extracted)
+    short_sections = {k: re.sub(r"\s+", " ", v).strip()[:1200] + ("..." if len(v)>1200 else "") for k,v in sections.items()}
+    skills_text = sections.get("skills", "") + "\n" + sections.get("full_text", "")
+    extracted_skills = skill_extractor.extract(skills_text)
+
+    tfidf_score, top_terms = section_weighted_scoring(sections, job_description)
+    if tfidf_score == 0.0:
+        tfidf_score, top_terms = compute_tfidf_score(sections.get("full_text", ""), job_description)
+
+    try:
+        sbert_score = compute_sbert_score(sections.get("full_text", ""), job_description)
+    except Exception:
+        sbert_score = None
+
+    combined = combine_scores(tfidf_score, sbert_score)
+    top_terms_serializable = [[t, round(val,6)] for t, val in top_terms]
+
+    structured_result = None
+    rewrites_result = None
+    note = None
+
+    # optional structured extraction
+    if extract_structured_flag:
+        if not _HAS_LLM_UTILS:
+            raise HTTPException(status_code=503, detail="LLM utilities not installed.")
+        if not os.getenv("GEMINI_API_KEY"):
+            raise HTTPException(status_code=503, detail="GEMINI_API_KEY not configured.")
+        prompt = "Extract a structured resume JSON (name, contact, skills, education, experiences) from the raw text. Return valid JSON."
+        try:
+            raw = generate_structured(prompt=prompt + "\n\n" + sections.get("full_text","")[:30000])
+            # normalize: generate_structured already tries to return dict; but handle strings
+            if isinstance(raw, dict) and "__raw_text" in raw:
+                import json as _json
+                try:
+                    structured_result = _json.loads(raw["__raw_text"])
+                    if not isinstance(structured_result, dict):
+                        structured_result = {"__raw_text": raw["__raw_text"]}
+                except Exception:
+                    structured_result = {"__raw_text": raw["__raw_text"]}
+            elif isinstance(raw, str):
+                import json as _json
+                try:
+                    structured_result = _json.loads(raw)
+                    if not isinstance(structured_result, dict):
+                        structured_result = {"__raw_text": raw}
+                except Exception:
+                    structured_result = {"__raw_text": raw}
+            else:
+                structured_result = raw
+        except Exception as e:
+            logger.exception("Structured extraction failed")
+            structured_result = {"__error": str(e)}
+            note = (note or "") + " structured_extraction_failed;"
+
+    # optional rewrite bullets
+    if rewrite_bullets:
+        if not _HAS_LLM_UTILS:
+            raise HTTPException(status_code=503, detail="LLM utilities not installed.")
+        if not os.getenv("GEMINI_API_KEY"):
+            raise HTTPException(status_code=503, detail="GEMINI_API_KEY not configured.")
+        # simple heuristic: collect bullets from experience/projects sections
+        bullets = []
+        for sec_name in ("experience", "work experience", "projects"):
+            sec_text = sections.get(sec_name, "")
+            if not sec_text:
+                continue
+            parts = re.split(r'[\u2022•\-\n\r]+', sec_text)
+            for p in parts:
+                p = p.strip()
+                if len(p) > 20 and len(p.split()) >= 3:
+                    bullets.append(p)
+        bullets = bullets[:max_rewrite_bullets]
+        if bullets:
+            try:
+                rewrites_result = safe_rewrite_bullets(bullets, role_context=None, max_bullets=max_rewrite_bullets)
+            except Exception as e:
+                logger.exception("Rewrite bullets failed")
+                # provide explanations for each bullet
+                rewrites_result = [{"original": b, "rewrite": "", "explanation": f"LLM error: {e}"} for b in bullets]
+                note = (note or "") + " rewrite_failed;"
+
+    resp = FullPipelineResponse(
+        filename=resume.filename,
+        size_bytes=size,
+        parsed_sections=short_sections,
+        extracted_skills=extracted_skills,
+        tfidf_score=round(tfidf_score,6),
+        sbert_score=(round(sbert_score,6) if sbert_score is not None else None),
+        combined_score=round(combined,6),
+        top_tfidf_terms=top_terms_serializable,
+        structured_resume=structured_result,
+        rewritten_bullets=rewrites_result,
+        note=note
+    )
+    return resp
