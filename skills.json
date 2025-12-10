@@ -1,0 +1,22 @@
+{
+  "pytorch": ["pytorch", "torch"],
+  "tensorflow": ["tensorflow", "tf", "tensorflow2"],
+  "scikit-learn": ["scikit-learn", "sklearn"],
+  "python": ["python", "py"],
+  "c++": ["c++", "cpp"],
+  "sql": ["sql", "postgresql", "mysql", "sqlite"],
+  "docker": ["docker", "containers"],
+  "kubernetes": ["kubernetes", "k8s"],
+  "nlp": ["nlp", "natural language processing", "natural-language-processing"],
+  "computer vision": ["computer vision", "cv", "image processing", "image-processing"],
+  "pandas": ["pandas"],
+  "numpy": ["numpy", "np"],
+  "git": ["git", "github", "gitlab"],
+  "fastapi": ["fastapi"],
+  "streamlit": ["streamlit"],
+  "flask": ["flask"],
+  "react": ["react", "react.js", "reactjs"],
+  "docker-compose": ["docker-compose"],
+  "aws": ["aws", "amazon web services", "amazon-web-services"],
+  "gcp": ["gcp", "google cloud", "google cloud platform", "google-cloud"]
+}
