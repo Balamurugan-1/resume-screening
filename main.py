@@ -11,7 +11,7 @@ load_dotenv()
 import os, io, re, logging
 from typing import Optional, Dict, List, Any, Tuple
 from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Body
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import pdfplumber, docx
 import numpy as np
 
@@ -33,7 +33,7 @@ skill_extractor = SkillExtractor()
 
 # optional llm utils
 try:
-    from llm_utils import safe_rewrite_bullets, generate_structured
+    from llm_utils import safe_rewrite_bullets, generate_structured, suggest_resume_improvements
     _HAS_LLM_UTILS = True
 except Exception:
     _HAS_LLM_UTILS = False
@@ -266,16 +266,12 @@ class ScoreResponse(BaseModel):
     top_tfidf_terms: List[List[Any]]
     note: Optional[str] = None
 
-# -------------------------
-# Routes
-# -------------------------
-@app.get("/")
-def read_root():
-    model_note = "SBERT loaded" if sbert is not None else "SBERT not loaded"
-    return {"status": "ok", "note": model_note}
 
-@app.post("/score", response_model=ScoreResponse)
-async def score_resume(resume: UploadFile = File(...), job_description: str = Form(...)):
+async def _score_resume_internal(resume: UploadFile, job_description: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """
+    Shared scoring pipeline used by /score and the full pipeline endpoint.
+    Returns (response_payload, context_for_llm).
+    """
     contents = await resume.read()
     size = len(contents)
     resume.file.seek(0)
@@ -289,38 +285,58 @@ async def score_resume(resume: UploadFile = File(...), job_description: str = Fo
     skills_text = sections.get("skills", "") + "\n" + sections.get("full_text", "")
     extracted_skills = skill_extractor.extract(skills_text)
 
-    # Section-weighted TF-IDF (preferred)
     tfidf_score, top_terms = section_weighted_scoring(sections, job_description)
-    # fallback: if zero, try full-text
     if tfidf_score == 0.0:
-        tfidf_score, top_terms = compute_tfidf_score(sections.get("full_text",""), job_description)
+        tfidf_score, top_terms = compute_tfidf_score(sections.get("full_text", ""), job_description)
 
-    # SBERT
     try:
-        sbert_score = compute_sbert_score(sections.get("full_text",""), job_description)
+        sbert_score = compute_sbert_score(sections.get("full_text", ""), job_description)
     except Exception:
         sbert_score = None
 
     combined = combine_scores(tfidf_score, sbert_score)
 
-    top_terms_serializable = [[t, round(val,6)] for t, val in top_terms]
-    short_sections = {k: re.sub(r"\s+", " ", v).strip()[:1200] + ("..." if len(v)>1200 else "") for k,v in sections.items()}
+    top_terms_serializable = [[t, round(val, 6)] for t, val in top_terms]
+    short_sections = {k: re.sub(r"\s+", " ", v).strip()[:1200] + ("..." if len(v) > 1200 else "") for k, v in sections.items()}
 
     note = None
     if sbert is None:
         note = "SBERT not installed; only TF-IDF used."
 
-    return ScoreResponse(
+    response_payload = dict(
         filename=resume.filename,
         size_bytes=size,
         parsed_sections=short_sections,
         extracted_skills=extracted_skills,
-        tfidf_score=round(tfidf_score,6),
-        sbert_score=(round(sbert_score,6) if sbert_score is not None else None),
-        combined_score=round(combined,6),
+        tfidf_score=round(tfidf_score, 6),
+        sbert_score=(round(sbert_score, 6) if sbert_score is not None else None),
+        combined_score=round(combined, 6),
         top_tfidf_terms=top_terms_serializable,
-        note=note
+        note=note,
     )
+
+    llm_context = dict(
+        full_text=sections.get("full_text", ""),
+        extracted_skills=extracted_skills,
+        tfidf_score=tfidf_score,
+        sbert_score=sbert_score,
+        combined_score=combined,
+        top_terms=top_terms,
+    )
+    return response_payload, llm_context
+
+# -------------------------
+# Routes
+# -------------------------
+@app.get("/")
+def read_root():
+    model_note = "SBERT loaded" if sbert is not None else "SBERT not loaded"
+    return {"status": "ok", "note": model_note}
+
+@app.post("/score", response_model=ScoreResponse)
+async def score_resume(resume: UploadFile = File(...), job_description: str = Form(...)):
+    payload, _ = await _score_resume_internal(resume, job_description)
+    return ScoreResponse(**payload)
 
 # Optional LLM endpoints if llm_utils exists
 if _HAS_LLM_UTILS:
@@ -335,6 +351,18 @@ if _HAS_LLM_UTILS:
 
     class RewriteResponse(BaseModel):
         rewrites: List[RewriteResponseItem]
+
+    class LLMFeedback(BaseModel):
+        summary: Optional[str] = None
+        strengths: List[str] = Field(default_factory=list)
+        gaps: List[str] = Field(default_factory=list)
+        recommendations: List[str] = Field(default_factory=list)
+        resume_grade: Optional[str] = None
+        error: Optional[str] = None
+        raw: Optional[Any] = None
+
+    class FullPipelineResponse(ScoreResponse):
+        llm_feedback: Optional[LLMFeedback] = None
 
     @app.post("/rewrite_bullets", response_model=RewriteResponse)
     def rewrite_bullets(req: RewriteRequest):
@@ -367,3 +395,32 @@ if _HAS_LLM_UTILS:
             logger.exception("LLM structured extraction failed")
             raise HTTPException(status_code=500, detail=f"LLM error: {e}")
         return {"structured": structured}
+
+    @app.post("/full_pipeline", response_model=FullPipelineResponse)
+    async def full_pipeline(
+        resume: UploadFile = File(...),
+        job_description: str = Form(...),
+        llm_model: str = Form("gemini-1.5-flash"),
+    ):
+        api_key = os.getenv("GEMINI_API_KEY")
+        if not api_key:
+            raise HTTPException(status_code=503, detail="GEMINI_API_KEY not configured.")
+
+        payload, llm_ctx = await _score_resume_internal(resume, job_description)
+
+        try:
+            feedback = suggest_resume_improvements(
+                resume_text=llm_ctx.get("full_text", ""),
+                job_description=job_description,
+                extracted_skills=llm_ctx.get("extracted_skills", {}),
+                tfidf_score=llm_ctx.get("tfidf_score", 0.0),
+                sbert_score=llm_ctx.get("sbert_score"),
+                combined_score=llm_ctx.get("combined_score", 0.0),
+                top_terms=llm_ctx.get("top_terms", []),
+                model=llm_model,
+            )
+        except Exception as e:
+            logger.exception("LLM improvement generation failed")
+            feedback = {"summary": "LLM error generating feedback.", "error": str(e)}
+
+        return FullPipelineResponse(**payload, llm_feedback=LLMFeedback(**feedback))
